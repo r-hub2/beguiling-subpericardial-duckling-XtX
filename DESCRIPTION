@@ -1,0 +1,37 @@
+Package: XtX
+Type: Package
+Title: Fast and Memory-Efficient Algebra on Model Matrices
+Version: 0.0.1
+Authors@R: c(
+    person("Vincent", "Arel-Bundock", role = c("aut", "cre"),
+           email = "vincent.arel-bundock@umontreal.ca",
+           comment = c(ORCID = "0000-0003-2042-7063")),
+    person("R Core Team", role = c("ctb", "cph"),
+           comment = "Port of modelmatrix() from R's stats package"))
+Description: Perform linear algebra on model matrices without materializing
+    them in memory (e.g., products, cross-products, column sums, QR
+    decompositions). Designs are stored as plans and computations are run
+    directly on factor codes and numeric variables, which can save time and
+    memory. For supported formulas, a full matrix built on request is
+    designed to match the output of model.matrix() bit for bit. Algebraic
+    operations generally agree, up to rounding, with the same operations
+    on that matrix. The data used in the design can come from a data frame,
+    a 'DuckDB' database or 'Parquet' files.
+License: GPL (>= 2)
+Copyright: See the file inst/COPYRIGHTS.
+URL: https://github.com/vincentarelbundock/XtX
+BugReports: https://github.com/vincentarelbundock/XtX/issues
+Depends: R (>= 4.4.0)
+Imports: checkmate, compiler, Matrix, methods, stats, utils
+Suggests: tinytest, splines, MASS, lme4, nlme, glmmTMB, betareg,
+        ordinal, DBI, duckdb (>= 1.3.0), survival, estimatr, ivreg,
+        pscl, nnet, fixest, tibble, data.table
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Config/roxygen2/version: 8.1.1
+NeedsCompilation: yes
+Packaged: 2026-12-14 16:12:30 UTC; vincent
+Author: Vincent Arel-Bundock [aut, cre] (ORCID:
+    <https://orcid.org/0000-0003-2042-7063>),
+  R Core Team [ctb, cph] (Port of modelmatrix() from R's stats package)
+Maintainer: Vincent Arel-Bundock <vincent.arel-bundock@umontreal.ca>

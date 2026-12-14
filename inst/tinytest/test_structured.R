@@ -1,0 +1,360 @@
+if (!at_home()) {
+    exit_file("at home only: not run on CRAN")
+}
+source("helpers.R")
+library(XtX)
+
+# The column-structured kernels (used for finite designs) agree with the
+# dense computation and with the row kernels, up to rounding.
+close_to <- function(a, b, tol = 1e-10) {
+    a <- unname(as.matrix(a))
+    b <- unname(as.matrix(b))
+    identical(dim(a), dim(b)) &&
+        isTRUE(all(abs(a - b) <= tol * pmax(1, abs(b))))
+}
+rows_only <- function(expr) {
+    old <- options(xtx.structured = FALSE)
+    on.exit(options(old))
+    expr
+}
+
+set.seed(21)
+used <- 0
+for (r in 1:150) {
+    d <- fuzz_data(sample(c(5, 40, 300), 1), special = FALSE)
+    fo <- fuzz_formula()
+    D <- tryCatch(suppressWarnings(design_matrix(fo, d, contrasts.arg = fuzz_contrasts(d))), error = function(e) NULL)
+    if (is.null(D) || ncol(D) == 0L) {
+        next
+    }
+    X <- as.matrix(D)
+    if (!all(is.finite(X)) || !XtX:::xtx_struct_ok(D)) {
+        next
+    }
+    used <- used + 1
+    info <- paste(r, deparse(fo))
+    n <- nrow(X)
+    p <- ncol(X)
+    w <- runif(n)
+    b <- rnorm(p)
+    B <- matrix(rnorm(3 * p), p)
+    Y <- matrix(rnorm(2 * n), n)
+    expect_true(close_to(crossprod(D), crossprod(X)), info = paste(info, "gram"))
+    expect_true(close_to(crossprod(D, w * D), crossprod(X, w * X)), info = paste(info, "weighted gram"))
+    expect_true(close_to(crossprod(sqrt(w) * D), crossprod(sqrt(w) * X)), info = paste(info, "scaled gram"))
+    expect_true(close_to(crossprod(D, Y), crossprod(X, Y)), info = paste(info, "xty"))
+    expect_true(close_to(crossprod(w * D, Y), crossprod(w * X, Y)), info = paste(info, "scaled xty"))
+    expect_true(close_to(D %*% b, X %*% b), info = paste(info, "mult"))
+    expect_true(close_to(D %*% B, X %*% B), info = paste(info, "mult matrix"))
+    expect_true(close_to((w * D) %*% b, (w * X) %*% b), info = paste(info, "scaled mult"))
+    expect_true(close_to(crossprod(D), rows_only(crossprod(D))), info = paste(info, "gram vs rows"))
+    expect_true(close_to(D %*% b, rows_only(D %*% b)), info = paste(info, "mult vs rows"))
+}
+expect_true(used > 50)
+
+# Designs the structured kernels decline: missing factor codes, non-finite
+# or overflowing values, non-finite weights or scales. The row kernels then
+# reproduce NA, NaN and Inf where the dense computation has them.
+d <- data.frame(x = c(1, Inf, 3, 4), f = factor(c("a", "b", NA, "a")), y = 1:4)
+p <- design_matrix(y ~ x + f, d[c(1, 4), ])
+D <- design_matrix(p, d)
+expect_false(XtX:::xtx_struct_ok(D))
+D2 <- design_matrix(y ~ x * f, data.frame(x = c(1e200, 2, 3), f = gl(3, 1), y = 1:3))
+expect_false(XtX:::xtx_struct_ok(D2))
+D3 <- design_matrix(y ~ x * f, data.frame(x = c(1, 2, 3, 4), f = gl(2, 2), y = 1:4))
+expect_true(XtX:::xtx_struct_ok(D3))
+X3 <- as.matrix(D3)
+w <- c(1, NA, 2, 3)
+expect_identical(is.na(crossprod(D3, w * D3)), is.na(crossprod(X3, w * X3)))
+expect_identical(is.na(crossprod(D3, w)), is.na(crossprod(X3, w)))
+s <- c(1, Inf, 1, 1)
+expect_identical(unname(is.nan((s * D3) %*% c(1, 1, 1, 1))), unname(is.nan((s * X3) %*% c(1, 1, 1, 1))))
+
+# the option turns the structured kernels off
+expect_false(rows_only(XtX:::xtx_struct_ok(D3)))
+
+# The model frame skips na.omit()'s copy when nothing is missing; results
+# stay identical to model.matrix() under every standard na.action, with and
+# without missing values, and with a custom na.action.
+mm_same <- function(fo, d, ...) {
+    a <- capture(function() as.matrix(design_matrix(fo, d, ...)))
+    b <- capture(function() model.matrix(fo, d, ...))
+    same_outcome(a, b)
+}
+d0 <- data.frame(y = rnorm(6), x = rnorm(6), f = gl(3, 2), ch = letters[c(1, 2, 1, 2, 1, 2)])
+d1 <- d0
+d1$x[2] <- NA
+d1$f[5] <- NA
+d2 <- d0
+rownames(d2) <- paste0("r", 1:6)
+custom <- function(object, ...) object[-1, , drop = FALSE]
+for (naa in list("na.omit", "na.exclude", "na.fail", "na.pass", custom)) {
+    old <- options(na.action = naa)
+    for (dd in list(d0, d1, d2)) {
+        expect_true(mm_same(y ~ x * f + ch, dd), info = paste(deparse(naa)[1], nrow(dd)))
+        expect_true(mm_same(~ log(abs(x)) + f, dd), info = paste(deparse(naa)[1], "no response"))
+    }
+    options(old)
+}
+d3 <- d1
+attr(d3, "na.action") <- "na.fail"
+expect_true(mm_same(y ~ x + f, d3))
+
+# Roborev 1271 regressions ----------------------------------------------
+
+# 2. The model frame is evaluated once, with or without missing values, and
+#    new levels on rows that na.omit() drops are not an error
+count <- 0
+tick <- function(x) {
+    count <<- count + 1
+    x
+}
+dd <- data.frame(y = rnorm(6), x = c(1, NA, 3, 4, 5, 6))
+count <- 0
+invisible(design_matrix(y ~ tick(x), dd))
+expect_equal(count, 1)
+dd$x[2] <- 2
+count <- 0
+invisible(design_matrix(y ~ tick(x), dd))
+expect_equal(count, 1)
+dx <- data.frame(y = rnorm(4), x = c(1, NA, 3, 4), f = factor(c("a", "c", "b", "a")))
+expect_true(mm_same(y ~ x + f, dx, xlev = list(f = c("a", "b"))))
+
+# 4-5. Row scales are not combined or moved when that would overflow
+D45 <- design_matrix(~ 0 + x, data.frame(x = 1e-160))
+X45 <- as.matrix(D45)
+expect_equal(unname(crossprod(1e160 * D45)), unname(crossprod(1e160 * X45)))
+expect_equal(unname(crossprod(1e160 * D45, 1e160)), unname(crossprod(1e160 * X45, 1e160)))
+expect_equal(unname(crossprod(1e160 * D45, 1e160 * D45)), unname(crossprod(1e160 * X45)))
+expect_equal(unname(drop((1e160 * D45) %*% 1e160)), unname(drop((1e160 * X45) %*% 1e160)))
+expect_true(is.finite(crossprod(1e160 * D45)))
+
+# 7. Combined factor levels beyond int range (1300^3 > 2^31): the structured
+#    kernels decline instead of overflowing
+lv <- as.character(1:1300) # 1300^3 combined levels > 2^31
+d7 <- data.frame(
+    f1 = factor(c("1", "2", "3"), levels = lv),
+    f2 = factor(c("3", "1", "2"), levels = lv),
+    f3 = factor(c("2", "3", "1"), levels = lv)
+)
+cm <- matrix(seq_len(1300) / 1300, ncol = 1)
+D7 <- design_matrix(~ f1 * f2 * f3, d7, contrasts.arg = list(f1 = cm, f2 = cm, f3 = cm))
+expect_false(XtX:::xtx_struct_ok(D7))
+X7 <- as.matrix(D7)
+expect_equal(unname(crossprod(D7)), unname(crossprod(X7)))
+
+# Roborev 1272 regressions -------------------------------------------------
+
+# 2. No underflow from moving scales or regrouping products
+D2 <- design_matrix(~ 0 + x, data.frame(x = 1e-150))
+X2 <- as.matrix(D2)
+expect_equal(unname(drop((1e100 * D2) %*% 1e-200)), unname(drop((1e100 * X2) %*% 1e-200)))
+expect_true(drop((1e100 * D2) %*% 1e-200) != 0)
+D2b <- design_matrix(~ 0 + x, data.frame(x = 1e150))
+X2b <- as.matrix(D2b)
+expect_equal(unname(crossprod(1e-100 * D2b, 1e-250)), unname(crossprod(1e-100 * X2b, 1e-250)))
+expect_true(crossprod(1e-100 * D2b, 1e-250) != 0)
+
+# 3. Tiny numerics times large contrasts: the structured kernels decline,
+#    so X'X keeps entries whose squares would underflow if regrouped
+d3 <- data.frame(y = rnorm(4), x = c(1, 2, 3, 4) * 1e-200, f = factor(c("a", "b", "a", "b")))
+cm3 <- matrix(c(-1e100, 1e100), ncol = 1)
+D3 <- design_matrix(y ~ x:f, d3, contrasts.arg = list(f = cm3))
+expect_false(XtX:::xtx_struct_ok(D3))
+X3 <- as.matrix(D3)
+expect_equal(qr(D3)$rank, qr(X3)$rank)
+
+# Factor x factor interactions (design.matrix#fj49): the structured kernels
+# take each factor of a pair of terms in turn (selections in place, other
+# contrasts by products), with moments by cell of the union of the two
+# terms' factors. They agree with the row kernels and with model.matrix(),
+# for 2- and 3-way interactions, with and without weights, with empty
+# cells and unused levels, and for every kind of contrast.
+set.seed(49)
+ff_data <- function(n) {
+    d <- data.frame(
+        y = rnorm(n),
+        x = rnorm(n),
+        z = runif(n),
+        f1 = factor(sample(letters[1:6], n, TRUE), levels = letters[1:7]), # unused level
+        f2 = factor(sample(LETTERS[1:4], n, TRUE)),
+        f3 = factor(sample(c("u", "v", "w"), n, TRUE)),
+        lg = sample(c(TRUE, FALSE), n, TRUE)
+    )
+    ## empty cells: f1 = "a" never meets f2 = "A", f3 = "u" never meets f2 = "B"
+    d$f2[d$f1 == "a" & d$f2 == "A"] <- "C"
+    d$f3[d$f3 == "u" & d$f2 == "B"] <- "v"
+    d
+}
+sel_cm <- matrix(c(0, 2, 0, 0, 0, 0, 1, -1), 4, 2) # a selection: two levels in one column
+ff_formulas <- list(
+    y ~ f1 * f2,
+    y ~ f1 * f2 * f3,
+    y ~ f1:f2,
+    y ~ 0 + f1:f2:f3,
+    y ~ f1 * f3 + f2,
+    y ~ f1 + f1:f2,
+    y ~ x * f1 * f2,
+    y ~ x:f1:f2 + f3,
+    y ~ poly(x, 2) * f1 * f3,
+    y ~ f1 * lg * f3,
+    y ~ (f1 + f2 + f3)^2 + z
+)
+ff_contrasts <- list(
+    NULL,
+    list(f1 = "contr.sum", f2 = "contr.helmert", f3 = "contr.poly"),
+    list(f1 = "contr.SAS", f2 = "contr.sum"),
+    list(f2 = sel_cm)
+)
+for (n in c(30, 400)) {
+    d <- ff_data(n)
+    w <- runif(n)
+    g <- sample(1:5, n, TRUE)
+    for (fo in ff_formulas) {
+        for (ca in ff_contrasts) {
+            info <- paste(n, deparse(fo), paste(names(ca), collapse = ","))
+            D <- suppressWarnings(design_matrix(fo, d, contrasts.arg = ca))
+            X <- suppressWarnings(model.matrix(fo, d, contrasts.arg = ca))
+            expect_true(XtX:::xtx_struct_ok(D), info = info)
+            expect_true(close_to(crossprod(D), crossprod(X)), info = paste(info, "gram"))
+            expect_true(close_to(crossprod(D), rows_only(crossprod(D))), info = paste(info, "gram vs rows"))
+            expect_true(isSymmetric(unname(crossprod(D))), info = paste(info, "symmetric"))
+            expect_true(close_to(crossprod(D, w * D), crossprod(X, w * X)), info = paste(info, "weighted"))
+            expect_true(
+                close_to(crossprod(D, w * D), rows_only(crossprod(D, w * D))),
+                info = paste(info, "weighted vs rows")
+            )
+            expect_true(close_to(crossprod(sqrt(w) * D), crossprod(sqrt(w) * X)), info = paste(info, "scaled"))
+            Y <- cbind(d$y, w)
+            expect_true(close_to(crossprod(D, Y), crossprod(X, Y)), info = paste(info, "xty"))
+            B <- matrix(rnorm(2 * ncol(X)), ncol(X))
+            expect_true(close_to(D %*% B, X %*% B), info = paste(info, "mult"))
+            expect_true(close_to(design_statistic(D, "sum", by = g), rowsum(X, g)), info = paste(info, "group sums"))
+            gs <- XtX:::xtx_p_colsums_groups(w * D, list(XtX:::xtx_c_codes(g, 5L)))[[1L]]
+            expect_true(close_to(gs$S, rowsum(w * X, g)), info = paste(info, "structured group sums"))
+            expect_true(close_to(quadratic_diagonal(D, diag(ncol(X))), rowSums(X^2)), info = paste(info, "quad"))
+        }
+    }
+}
+
+# ---- the range of the values of a variable (range_scan() in
+# src/structured.c: chunks of 4096 values, four chains): xtx_in_range()
+# against the test value by value, at every position of a chunk and of a
+# chain, and xtx_struct_ok() on designs whose variables leave the bounds at
+# one row
+in_range_ref <- function(x, lo, hi) all(is.finite(x) & abs(x) <= hi & (x == 0 | abs(x) >= lo))
+set.seed(77)
+for (n in c(0L, 1L, 3L, 4L, 5L, 4095L, 4096L, 4097L, 8191L, 8200L, 12289L)) {
+    x <- rnorm(n)
+    expect_identical(XtX:::xtx_in_range(x, 1e-100, 1e100), in_range_ref(x, 1e-100, 1e100), info = paste("n =", n))
+    if (n == 0L) {
+        next
+    }
+    for (pos in unique(pmin(n, c(1L, 2L, 3L, 4L, 4095L, 4096L, 4097L, n - 1L, n)))) {
+        if (pos < 1L) {
+            next
+        }
+        for (bad in c(Inf, -Inf, NaN, NA, 1e101, -1e101, 1e-101, -1e-101, 0)) {
+            xb <- x
+            xb[pos] <- bad
+            expect_identical(
+                XtX:::xtx_in_range(xb, 1e-100, 1e100),
+                in_range_ref(xb, 1e-100, 1e100),
+                info = paste("n =", n, "pos =", pos, "value =", bad)
+            )
+        }
+    }
+}
+expect_true(XtX:::xtx_in_range(numeric(5), 1e-100, 1e100))
+expect_true(XtX:::xtx_in_range(c(0, 1e-100, -1e100), 1e-100, 1e100))
+n <- 9000L
+ds <- data.frame(y = rnorm(n), x = rnorm(n), z = rnorm(n))
+expect_true(XtX:::xtx_struct_ok(design_matrix(y ~ x + z, ds)))
+for (pos in c(1L, 4096L, 4097L, 8999L, 9000L)) {
+    for (bad in c(Inf, -Inf, 1e60, 1e-60)) {
+        db <- ds
+        db$z[pos] <- bad
+        expect_false(XtX:::xtx_struct_ok(design_matrix(y ~ x + z, db)), info = paste("pos =", pos, "value =", bad))
+    }
+}
+ds$z[17L] <- 0
+expect_true(XtX:::xtx_struct_ok(design_matrix(y ~ x + z, ds)))
+
+# xtx_struct_ok() scans a variable once however many terms use it (the
+# treatment of an interaction model, say): the range found for one term
+# still enters the bound of every later term that uses the variable, and a
+# missing or out-of-range code of a shared factor still declines the design.
+set.seed(78)
+n <- 50L
+ds <- data.frame(y = rnorm(n), x = rnorm(n), z = rnorm(n), f = gl(5, 10))
+fs <- y ~ x * f + x:z + x:z:f + z
+expect_true(XtX:::xtx_struct_ok(design_matrix(fs, ds)))
+# alone within the bounds, but not their product in x:z and x:z:f
+db <- ds
+db$x[7L] <- 1e30
+db$z[9L] <- 1e30
+expect_true(XtX:::xtx_struct_ok(design_matrix(y ~ x + z, db)))
+expect_false(XtX:::xtx_struct_ok(design_matrix(fs, db)))
+expect_false(XtX:::xtx_struct_ok(design_matrix(y ~ x + z + x:z, db)))
+# a bad value of the shared variable, at the first or last row, and a
+# missing code of the shared factor, through a design reused on new data
+# (which keeps every row: a model frame from a formula drops NaN and NA)
+p <- design_matrix(fs, ds)
+for (pos in c(1L, n)) {
+    for (bad in c(Inf, NaN, NA, 1e60)) {
+        db <- ds
+        db$x[pos] <- bad
+        expect_false(XtX:::xtx_struct_ok(design_matrix(p, db)), info = paste("x: pos =", pos, "value =", bad))
+    }
+}
+db <- ds
+db$f[c(3L, n)] <- NA
+expect_false(XtX:::xtx_struct_ok(design_matrix(p, db)))
+# the structured products agree with the dense ones on such a design
+D <- design_matrix(fs, ds)
+X <- as.matrix(D)
+b <- rnorm(ncol(X))
+expect_true(close_to(D %*% b, X %*% b))
+expect_true(close_to(design_statistic(D, "sum", by = ds$f), rowsum(X, ds$f)))
+
+# The scan of a numeric variable (range_scan() in src/structured.c, with
+# SSE2 vectors of two values in four chains, then scalar chains for the
+# rest of each chunk of 4096): the smallest non-zero and the largest
+# absolute value, 1 for either when there is none, or nothing when a value
+# is not finite. design_matrix() scans when it builds a design. Checked
+# against R at every position of a vector, a chain and a chunk.
+scan_ref <- function(x) {
+    if (!all(is.finite(x))) {
+        return(numeric(0))
+    }
+    a <- abs(x)
+    nz <- a[a > 0]
+    c(if (length(nz)) min(nz) else 1, if (any(a > 0)) max(a) else 1)
+}
+# (rows with NA or NaN leave the model frame, so values are given by
+# within(), which scans the variable it replaces, on a design of as many
+# rows)
+scan_of <- function(vals) {
+    D <- within(design_matrix(~x, data.frame(x = as.numeric(seq_along(vals)))), x <- vals)
+    XtX:::xtx_struct_ok(D)
+    D$cache$struct_scan[[2L]][[which(names(D$vars) == "x")]]
+}
+set.seed(78)
+for (n in c(1L, 2L, 7L, 8L, 9L, 15L, 16L, 17L, 4095L, 4096L, 4097L, 4103L, 8200L)) {
+    x <- rnorm(n) * 10^runif(n, -5, 5)
+    expect_identical(scan_of(x), scan_ref(x), info = paste("n =", n))
+    for (pos in unique(pmin(n, c(1L, 2L, 3L, 8L, 9L, 4096L, 4097L, n)))) {
+        for (v in c(0, -0, 5e-324, -1e-310, 1e300, -1e300, Inf, -Inf, NaN, NA)) {
+            xb <- x
+            xb[pos] <- v
+            expect_identical(scan_of(xb), scan_ref(xb), info = paste("n =", n, "pos =", pos, "value =", v))
+        }
+    }
+}
+expect_identical(scan_of(numeric(20)), c(1, 1))
+expect_identical(scan_of(c(numeric(19), -3e-200)), c(3e-200, 3e-200))
+# design_matrix() does not scan a design: its first structured operation does
+D <- design_matrix(~x, data.frame(x = c(numeric(19), -3e-200)))
+expect_true(is.null(D$cache$struct_scan))
+invisible(crossprod(D))
+expect_identical(D$cache$struct_scan[[2L]][[1L]], c(3e-200, 3e-200))
